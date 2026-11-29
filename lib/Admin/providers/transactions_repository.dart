@@ -28,12 +28,10 @@ class TransactionData extends ChangeNotifier {
   double? _selectedLength;
   String? _selectedSort;
 
-  // Delegated helpers so existing UI callers (like TransactionDetailPage) keep working
   Future<ItemRow?> itemFor(TransactionModel tx) => _itemsRepo.itemFor(tx);
   Future<bool> locationExists(String locationCode) =>
       _locationsRepo.locationExists(locationCode);
 
-  // Getter that returns the filtered and sorted list of transactions
   List<TransactionModel> get transactions {
     var list = List<TransactionModel>.from(transactionDataList);
 
@@ -227,8 +225,53 @@ class TransactionData extends ChangeNotifier {
       throw InsufficientStockException(
         'Insufficient stock for $itemCode. '
         'Available: $available, required: $required',
+        available: available,
+        requested: required,
       );
     }
+  }
+
+  void _addItemStockUpdates({
+    required Map<String, Object?> changes,
+    required ItemRow itemRow,
+    required int delta,
+  }) {
+    if (delta == 0) return;
+    changes['items/${itemRow.key}/${ItemRow.stockField}'] =
+        ServerValue.increment(delta);
+
+    if (itemRow.data.containsKey('Total Weight')) {
+      final weightDelta = delta * itemRow.length * itemRow.sw;
+      changes['items/${itemRow.key}/Total Weight'] = ServerValue.increment(
+        weightDelta,
+      );
+    }
+  }
+
+  String _resolveMenuLabel(
+    String? rawType,
+    String direction, {
+    bool includeRetired = false,
+  }) {
+    final candidate = (rawType ?? '').trim();
+    final pool = includeRetired
+        ? [
+            ...typesFor(direction),
+            ...kRetiredTypes.where((t) => t.direction == direction),
+          ]
+        : typesFor(direction);
+
+    for (final t in pool) {
+      if (t.label == candidate || t.code == candidate) {
+        return t.label;
+      }
+    }
+    if (candidate == kReversalType.label || candidate == kReversalType.code) {
+      return kReversalType.label;
+    }
+
+    final fallbackCode = defaultTypeFor(direction);
+    return typeByCode(fallbackCode)?.label ?? fallbackCode;
   }
 
   Future<void> updateTransaction({
@@ -239,34 +282,47 @@ class TransactionData extends ChangeNotifier {
     final now = DateTime.now();
     final root = FirebaseDatabase.instance.ref();
 
+    final normalizedDir = updated.direction.toUpperCase() == 'OUT'
+        ? 'OUT'
+        : 'IN';
+    final resolvedType = _resolveMenuLabel(
+      updated.type,
+      normalizedDir,
+      includeRetired: true,
+    );
+    final normalizedUpdated = updated.copyWith(
+      direction: normalizedDir,
+      type: resolvedType,
+    );
+
     final Map<String, Object?> changes = {
-      'transactions/$id/locationCode': updated.locationCode,
-      'transactions/$id/quantity': updated.quantity,
-      'transactions/$id/direction': updated.direction,
-      'transactions/$id/type': updated.type,
+      'transactions/$id/locationCode': normalizedUpdated.locationCode,
+      'transactions/$id/quantity': normalizedUpdated.quantity,
+      'transactions/$id/direction': normalizedUpdated.direction,
+      'transactions/$id/type': normalizedUpdated.type,
       'transactions/$id/editedAt': now.toUtc().toIso8601String(),
     };
 
     final oldRow = await _itemsRepo.requireItem(original);
-    final newRow = await _itemsRepo.requireItem(updated);
+    final newRow = await _itemsRepo.requireItem(normalizedUpdated);
     final oldItemId = (oldRow.data['id'] as num?)?.toInt() ?? original.itemId;
-    final newItemId = (newRow.data['id'] as num?)?.toInt() ?? updated.itemId;
+    final newItemId =
+        (newRow.data['id'] as num?)?.toInt() ?? normalizedUpdated.itemId;
 
     int? syncedOldStock;
     int? syncedNewStock;
 
     if (oldRow.key == newRow.key) {
-      final delta = updated.stockEffect - original.stockEffect;
+      final delta = normalizedUpdated.stockEffect - original.stockEffect;
       if (delta != 0) {
         final resultingQuantity = newRow.quantity + delta;
         _ensureSufficientStock(
           resultingQuantity: resultingQuantity,
-          itemCode: updated.itemCode,
+          itemCode: normalizedUpdated.itemCode,
           available: newRow.quantity,
           required: -delta,
         );
-        changes['items/${newRow.key}/${ItemRow.stockField}'] =
-            ServerValue.increment(delta);
+        _addItemStockUpdates(changes: changes, itemRow: newRow, delta: delta);
         syncedNewStock = resultingQuantity;
       }
     } else {
@@ -278,18 +334,24 @@ class TransactionData extends ChangeNotifier {
         required: original.stockEffect,
       );
 
-      final newResult = newRow.quantity + updated.stockEffect;
+      final newResult = newRow.quantity + normalizedUpdated.stockEffect;
       _ensureSufficientStock(
         resultingQuantity: newResult,
-        itemCode: updated.itemCode,
+        itemCode: normalizedUpdated.itemCode,
         available: newRow.quantity,
-        required: -updated.stockEffect,
+        required: -normalizedUpdated.stockEffect,
       );
 
-      changes['items/${oldRow.key}/${ItemRow.stockField}'] =
-          ServerValue.increment(-original.stockEffect);
-      changes['items/${newRow.key}/${ItemRow.stockField}'] =
-          ServerValue.increment(updated.stockEffect);
+      _addItemStockUpdates(
+        changes: changes,
+        itemRow: oldRow,
+        delta: -original.stockEffect,
+      );
+      _addItemStockUpdates(
+        changes: changes,
+        itemRow: newRow,
+        delta: normalizedUpdated.stockEffect,
+      );
       syncedOldStock = oldResult;
       syncedNewStock = newResult;
     }
@@ -298,7 +360,7 @@ class TransactionData extends ChangeNotifier {
 
     final index = transactionDataList.indexWhere((t) => t.transactionId == id);
     if (index != -1) {
-      transactionDataList[index] = updated.copyWith(
+      transactionDataList[index] = normalizedUpdated.copyWith(
         editedAt: now,
         stock: syncedNewStock ?? transactionDataList[index].stock,
       );
@@ -331,7 +393,7 @@ class TransactionData extends ChangeNotifier {
     final id = original.transactionId!;
     final now = DateTime.now();
     final root = FirebaseDatabase.instance.ref();
-    final newId = await _nextTransactionId();
+    final newId = await _nextTransactionIdFast(root);
 
     final reversal = TransactionModel(
       transactionId: newId,
@@ -341,7 +403,7 @@ class TransactionData extends ChangeNotifier {
       locationCode: original.locationCode,
       quantity: original.quantity,
       direction: original.oppositeDirection,
-      type: kReversalType.code,
+      type: kReversalType.label,
       stockKeeperId: reversedBy,
       timestamp: now,
       reversalOf: id,
@@ -372,10 +434,12 @@ class TransactionData extends ChangeNotifier {
       'transactions/$id/reversedBy': reversedBy,
       'transactions/$id/reversedAt': now.toUtc().toIso8601String(),
       'transactions/$id/reversalId': newId,
-      'items/${row.key}/${ItemRow.stockField}': ServerValue.increment(
-        reversal.stockEffect,
-      ),
     };
+    _addItemStockUpdates(
+      changes: changes,
+      itemRow: row,
+      delta: reversal.stockEffect,
+    );
 
     await root.update(changes);
 
@@ -398,20 +462,119 @@ class TransactionData extends ChangeNotifier {
     return newId;
   }
 
-  Future<String> _nextTransactionId() async {
-    var next =
-        transactionDataList.fold<int>(
-          0,
-          (biggest, t) => t.numericId > biggest ? t.numericId : biggest,
-        ) +
-        1;
-    while (true) {
-      final id = 'tx_${next.toString().padLeft(3, '0')}';
-      final snap = await FirebaseDatabase.instance
-          .ref('transactions/$id')
-          .get();
-      if (!snap.exists) return id;
-      next++;
+  Future<String> _nextTransactionIdFast(DatabaseReference root) async {
+    int maxNum = transactionDataList.fold<int>(
+      0,
+      (biggest, t) => t.numericId > biggest ? t.numericId : biggest,
+    );
+
+    final snap = await root
+        .child('transactions')
+        .orderByKey()
+        .limitToLast(1)
+        .get();
+    if (snap.exists && snap.value is Map) {
+      final map = Map<dynamic, dynamic>.from(snap.value as Map);
+      for (final k in map.keys) {
+        final match = RegExp(r'(\d+)$').firstMatch(k.toString());
+        if (match != null) {
+          final n = int.parse(match.group(1)!);
+          if (n > maxNum) maxNum = n;
+        }
+      }
     }
+
+    return 'tx_${(maxNum + 1).toString().padLeft(3, '0')}';
+  }
+
+  Future<void> _ensureTransactionsNodeExists(DatabaseReference root) async {
+    final txRoot = root.child('transactions');
+    final snap = await txRoot.get();
+    if (!snap.exists || snap.value == null) {
+      await txRoot.set(<String, dynamic>{});
+    }
+  }
+
+  Future<String> createTransaction({
+    required ItemRow item,
+    required String locationCode,
+    required String direction,
+    required int quantity,
+    required String stockKeeperId,
+    String? type,
+    DateTime? timestamp,
+  }) async {
+    final normalizedDir = direction.toUpperCase() == 'OUT' ? 'OUT' : 'IN';
+    final stockDelta = normalizedDir == 'IN' ? quantity : -quantity;
+    final resolvedType = _resolveMenuLabel(type, normalizedDir);
+    final normalizedLocation = locationCode.trim().toUpperCase();
+
+    final row = await _itemsRepo.requireItem(
+      TransactionModel(
+        transactionId: '',
+        numericId: 0,
+        itemId: item.id,
+        locationCode: normalizedLocation,
+        quantity: quantity,
+        direction: normalizedDir,
+        type: resolvedType,
+        stockKeeperId: stockKeeperId,
+        timestamp: DateTime.now(),
+        itemCode: item.code,
+        itemName: item.code,
+        uomCode: item.uomCode,
+        color: item.color,
+        length: item.length,
+        sw: item.sw,
+        totalWeight: item.totalWeightKg,
+        stock: item.quantity,
+      ),
+    );
+
+    final resultingQuantity = row.quantity + stockDelta;
+    _ensureSufficientStock(
+      resultingQuantity: resultingQuantity,
+      itemCode: item.code,
+      available: row.quantity,
+      required: quantity,
+    );
+
+    final root = FirebaseDatabase.instance.ref();
+    await _ensureTransactionsNodeExists(root);
+
+    final now = timestamp ?? DateTime.now();
+    final newId = await _nextTransactionIdFast(root);
+    final resolvedItemId = item.id ?? (row.data['id'] as num?)?.toInt();
+
+    final tx = TransactionModel(
+      transactionId: newId,
+      numericId: int.parse(newId.substring(3)),
+      itemId: resolvedItemId,
+      locationCode: normalizedLocation,
+      quantity: quantity,
+      direction: normalizedDir,
+      type: resolvedType,
+      stockKeeperId: stockKeeperId,
+      timestamp: now,
+      itemCode: item.code,
+      itemName: item.code,
+      uomCode: item.uomCode,
+      color: item.color,
+      length: item.length,
+      sw: item.sw,
+      totalWeight: item.totalWeightKg,
+      stock: resultingQuantity,
+    );
+
+    final Map<String, Object?> updates = {'transactions/$newId': tx.toJson()};
+    _addItemStockUpdates(changes: updates, itemRow: row, delta: stockDelta);
+
+    await root.update(updates);
+
+    transactionDataList.insert(0, tx);
+    _syncItemStockInList(itemId: resolvedItemId, newStock: resultingQuantity);
+    notifyListeners();
+
+    return newId;
   }
 }

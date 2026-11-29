@@ -5,6 +5,37 @@ import 'package:firebase_database/firebase_database.dart';
 class ItemsRepository {
   final DatabaseReference _itemsRef = FirebaseDatabase.instance.ref('items');
 
+  // WHOLE TABLE (used by the Reports page)
+  List<ItemRow>? _cache;
+  List<ItemRow>? get cachedAll => _cache;
+
+  /// Reads the WHOLE `items` table (ONE read) and keeps it in [cachedAll].
+  /// Always goes to Firebase, because `Stock` changes all the time.
+  Future<List<ItemRow>> loadAll() async {
+    final snap = await _itemsRef.get();
+    final rows = <ItemRow>[];
+
+    void add(String key, Object? value) {
+      if (value is Map) {
+        rows.add(ItemRow(key: key, data: Map<String, dynamic>.from(value)));
+      }
+    }
+
+    if (snap.exists && snap.value != null) {
+      // Firebase returns a List when keys are 0,1,2... and a Map otherwise
+      // (a List can contain nulls where a row was deleted).
+      final raw = snap.value;
+      if (raw is Map) {
+        raw.forEach((k, v) => add('$k', v));
+      } else if (raw is List) {
+        for (var i = 0; i < raw.length; i++) {
+          add('$i', raw[i]);
+        }
+      }
+    }
+    return _cache = rows;
+  }
+
   /// Reads the item with [itemId] directly: items/<itemId - 1>, falling back to an indexed query.
   Future<ItemRow?> itemById(int itemId) async {
     final key = '${itemId - 1}';
@@ -28,6 +59,48 @@ class ItemsRepository {
       key: child.key!,
       data: Map<String, dynamic>.from(child.value as Map),
     );
+  }
+
+  /// The keeper's QR scan: ONE direct read of `items/(itemId - 1)`.
+  ///
+  /// Different from [itemById]: NO fallback search of the whole table.
+  /// Our rule is key = id − 1, so if that row isn't there (or holds another
+  /// id) the item doesn't exist → return null → "not registered".
+  /// That keeps a wrong label (e.g. ITM-999999) fast: one tiny read,
+  /// not a search through every item.
+  Future<ItemRow?> itemByIdDirect(int itemId) async {
+    final key = '${itemId - 1}';
+    final snap = await _itemsRef.child(key).get();
+    // `is! Map` = "is NOT a Map" (missing row, or unexpected data)
+    if (!snap.exists || snap.value is! Map) return null;
+    final data = Map<String, dynamic>.from(snap.value as Map);
+    // Safety: the row at this key must really be this id.
+    if ((data['id'] as num?)?.toInt() != itemId) return null;
+    return ItemRow(key: key, data: data);
+  }
+
+  /// ALL rows of [itemCode] (one row per LENGTH) — used when the keeper
+  /// TYPES an item code in "Enter manually".
+  ///
+  /// The QR label holds only the item code, and the same code can exist at
+  /// several lengths (e.g. 1BMBM010-AR801 at 5 m, 6 m and 7 m). So we return
+  /// every matching row and let the scanner decide:
+  ///   0 rows → not found · 1 row → done · 2+ rows → ask "which length?"
+  /// Indexed search (".indexOn": ["Item Code"]) → only the matches are sent.
+  Future<List<ItemRow>> findAllByCode(String itemCode) async {
+    final snap = await _itemsRef
+        .orderByChild('Item Code')
+        .equalTo(itemCode)
+        .get();
+    if (!snap.exists) return const [];
+    return [
+      for (final child in snap.children)
+        if (child.value is Map)
+          ItemRow(
+            key: child.key!,
+            data: Map<String, dynamic>.from(child.value as Map),
+          ),
+    ];
   }
 
   /// Finds the row matching [itemCode] and [length] (used for QR scans & legacy transactions).
