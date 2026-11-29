@@ -3,8 +3,10 @@ import 'dart:async';
 import 'package:aral_project/Admin/Models/item_row.dart';
 import 'package:aral_project/Admin/admin_routing.dart';
 import 'package:aral_project/Admin/providers/filter_provider.dart';
+import 'package:aral_project/Admin/providers/firebase_staff_repository.dart';
 import 'package:aral_project/Admin/providers/items_repository.dart';
 import 'package:aral_project/Admin/providers/locations_repository.dart';
+import 'package:aral_project/Admin/providers/staff_provider.dart';
 import 'package:aral_project/Admin/providers/transactions_repository.dart';
 import 'package:aral_project/Auth/staff_auth_service.dart';
 import 'package:aral_project/Landing/landing_page.dart';
@@ -20,7 +22,7 @@ import 'package:firebase_core/firebase_core.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
-void main() async {
+Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await Firebase.initializeApp(options: DefaultFirebaseOptions.currentPlatform);
 
@@ -41,7 +43,9 @@ void main() async {
               await catalog.load();
               final online = await ConnectivityService.instance
                   .checkInitialConnection();
-              if (online) await catalog.refreshIfStale();
+              if (online) {
+                await catalog.refreshIfStale();
+              }
             }());
             ConnectivityService.instance.onConnectivityChanged.listen((online) {
               if (online) unawaited(catalog.refreshIfStale());
@@ -55,8 +59,10 @@ void main() async {
             locationsRepo: context.read<LocationsRepository>(),
           ),
         ),
+        ChangeNotifierProvider(create: (_) => TransactionFilterProvider()),
         ChangeNotifierProvider(
-          create: (context) => TransactionFilterProvider(),
+          lazy: false,
+          create: (_) => StaffProvider(repository: FirebaseStaffRepository()),
         ),
         ChangeNotifierProvider(
           create: (context) => ScanFlowProvider(
@@ -69,18 +75,21 @@ void main() async {
           lazy: false,
           create: (context) {
             final txData = context.read<TransactionData>();
+            final auth = context.read<StaffAuthService>();
+
             final pending = PendingSyncProvider(
               pusher: (t) async {
                 final item = t.item;
                 if (item == null) return 'Missing item data';
                 try {
+                  final keeperId = auth.currentUser?.uid ?? 'StockKeeper';
                   await txData
                       .createTransaction(
                         item: item,
                         locationCode: t.location,
                         direction: t.direction,
                         quantity: t.quantity,
-                        stockKeeperId: 'StockKeeper',
+                        stockKeeperId: keeperId,
                         type: t.type,
                         timestamp: t.savedAt,
                       )
@@ -95,15 +104,18 @@ void main() async {
                 }
               },
             );
+
             unawaited(() async {
               final online = await ConnectivityService.instance
                   .checkInitialConnection();
               pending.setOnline(online);
               await pending.load();
             }());
+
             ConnectivityService.instance.onConnectivityChanged.listen(
               pending.setOnline,
             );
+
             return pending;
           },
         ),
@@ -124,12 +136,12 @@ class MyApp extends StatelessWidget {
       theme: AppTheme.lightTheme,
       home: const LandingPage(),
       routes: {
+        '/adminRouting': (context) => const AdminRouting(),
         '/itemScanPage': (context) => const WorkerRouting(
           title: 'Product Scanner',
           child: ScanProductPage(),
         ),
         '/landingPage': (context) => const LandingPage(),
-        '/admin': (context) => const AdminRouting(),
       },
     );
   }

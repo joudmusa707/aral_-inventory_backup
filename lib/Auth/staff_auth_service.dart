@@ -1,5 +1,6 @@
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_database/firebase_database.dart';
+import 'package:flutter/foundation.dart';
 
 enum StaffAccountStatus { pending, approved, rejected }
 
@@ -40,6 +41,20 @@ class StaffAuthService {
 
   final FirebaseAuth _auth;
   final FirebaseDatabase _db;
+
+  /// True while register/sign-in is running. RoleAuthGate uses this to ignore
+  /// the temporary Firebase session so Login/SignUp pages stay mounted and can
+  /// show "Request sent" and the approval banners.
+  final ValueNotifier<bool> authFlowInProgress = ValueNotifier(false);
+
+  Future<T> _runAuthFlow<T>(Future<T> Function() action) async {
+    authFlowInProgress.value = true;
+    try {
+      return await action();
+    } finally {
+      authFlowInProgress.value = false;
+    }
+  }
 
   Stream<User?> get authStateChanges => _auth.authStateChanges();
   User? get currentUser => _auth.currentUser;
@@ -113,6 +128,24 @@ class StaffAuthService {
     required String email,
     required String password,
     StaffRole role = StaffRole.storekeeper,
+  }) => _runAuthFlow(
+    () => _registerPendingAccount(
+      firstName: firstName,
+      middleName: middleName,
+      lastName: lastName,
+      email: email,
+      password: password,
+      role: role,
+    ),
+  );
+
+  Future<void> _registerPendingAccount({
+    required String firstName,
+    required String middleName,
+    required String lastName,
+    required String email,
+    required String password,
+    StaffRole role = StaffRole.storekeeper,
   }) async {
     final cleanEmail = email.trim().toLowerCase();
     final cred = await _auth.createUserWithEmailAndPassword(
@@ -157,6 +190,11 @@ class StaffAuthService {
   }
 
   Future<StaffSessionResult> signInWithEmail({
+    required String email,
+    required String password,
+  }) => _runAuthFlow(() => _signInWithEmail(email: email, password: password));
+
+  Future<StaffSessionResult> _signInWithEmail({
     required String email,
     required String password,
   }) async {

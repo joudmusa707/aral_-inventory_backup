@@ -22,6 +22,11 @@ class RoleAuthGate extends StatefulWidget {
 
 class _RoleAuthGateState extends State<RoleAuthGate> {
   late final StaffAuthService _auth = widget.authService ?? StaffAuthService();
+  // Must be created once. `authStateChanges` returns a NEW stream on every
+  // call; passing it straight into StreamBuilder would re-subscribe on every
+  // rebuild, flash the spinner, and destroy the Login/SignUp page state.
+  late final Stream<User?> _authStream = _auth.authStateChanges;
+
   bool _showSignUp = false;
   String? _loadedUid;
   Future<StaffProfile?>? _profileFuture;
@@ -41,51 +46,35 @@ class _RoleAuthGateState extends State<RoleAuthGate> {
 
   @override
   Widget build(BuildContext context) {
-    return StreamBuilder<User?>(
-      stream: _auth.authStateChanges,
-      builder: (context, authSnapshot) {
-        if (authSnapshot.connectionState == ConnectionState.waiting) {
-          return const Scaffold(
-            body: Center(child: CircularProgressIndicator()),
-          );
-        }
-
-        final user = authSnapshot.data;
-        if (user == null) {
-          _resetCachedProfile();
-
-          if (_showSignUp) {
-            return SignUpPage(
-              authService: _auth,
-              onGoToLogin: () => setState(() => _showSignUp = false),
-            );
-          }
-
-          return LoginPage(
-            authService: _auth,
-            onApprovedLogin: () => setState(() => _resetCachedProfile()),
-            onOpenSignUp: () => setState(() => _showSignUp = true),
-          );
-        }
-
-        return FutureBuilder<StaffProfile?>(
-          future: _profileForUser(user),
-          builder: (context, profileSnapshot) {
-            if (profileSnapshot.connectionState == ConnectionState.waiting) {
+    return ValueListenableBuilder<bool>(
+      valueListenable: _auth.authFlowInProgress,
+      builder: (context, flowBusy, _) {
+        return StreamBuilder<User?>(
+          stream: _authStream,
+          builder: (context, authSnapshot) {
+            if (authSnapshot.connectionState == ConnectionState.waiting) {
               return const Scaffold(
                 body: Center(child: CircularProgressIndicator()),
               );
             }
 
-            final profile = profileSnapshot.data;
-            if (profile == null ||
-                profile.status != StaffAccountStatus.approved) {
-              WidgetsBinding.instance.addPostFrameCallback((_) {
-                if (mounted) {
-                  _resetCachedProfile();
-                  _auth.signOut();
-                }
-              });
+            // currentUser is cleared as soon as signOut() completes, even if
+            // the stream event arrives a moment later.
+            final user = _auth.currentUser == null ? null : authSnapshot.data;
+
+            // While a sign-up / login is running, Firebase briefly holds a
+            // signed-in session. Ignore it so the Login/SignUp page keeps its
+            // state and can show "Request sent" or the approval banners.
+            if (user == null || flowBusy) {
+              if (user == null) _resetCachedProfile();
+
+              if (_showSignUp) {
+                return SignUpPage(
+                  authService: _auth,
+                  onGoToLogin: () => setState(() => _showSignUp = false),
+                );
+              }
+
               return LoginPage(
                 authService: _auth,
                 onApprovedLogin: () => setState(() => _resetCachedProfile()),
@@ -93,9 +82,38 @@ class _RoleAuthGateState extends State<RoleAuthGate> {
               );
             }
 
-            return profile.role == StaffRole.admin
-                ? widget.adminHome
-                : widget.storekeeperHome;
+            return FutureBuilder<StaffProfile?>(
+              future: _profileForUser(user),
+              builder: (context, profileSnapshot) {
+                if (profileSnapshot.connectionState ==
+                    ConnectionState.waiting) {
+                  return const Scaffold(
+                    body: Center(child: CircularProgressIndicator()),
+                  );
+                }
+
+                final profile = profileSnapshot.data;
+                if (profile == null ||
+                    profile.status != StaffAccountStatus.approved) {
+                  WidgetsBinding.instance.addPostFrameCallback((_) {
+                    if (mounted) {
+                      _resetCachedProfile();
+                      _auth.signOut();
+                    }
+                  });
+                  return LoginPage(
+                    authService: _auth,
+                    onApprovedLogin: () =>
+                        setState(() => _resetCachedProfile()),
+                    onOpenSignUp: () => setState(() => _showSignUp = true),
+                  );
+                }
+
+                return profile.role == StaffRole.admin
+                    ? widget.adminHome
+                    : widget.storekeeperHome;
+              },
+            );
           },
         );
       },
