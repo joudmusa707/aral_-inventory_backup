@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:aral_project/Auth/staff_auth_service.dart';
 import 'package:aral_project/Theme/theme.dart';
 import 'package:firebase_auth/firebase_auth.dart';
@@ -25,8 +27,11 @@ class _SignUpPageState extends State<SignUpPage> {
   final TextEditingController _confirmPasswordController =
       TextEditingController();
 
+  AutovalidateMode _autovalidateMode = AutovalidateMode.disabled;
   bool _obscurePassword = true;
   bool _isSubmitting = false;
+  bool _isGoogleSubmitting = false;
+  int _googleAttemptId = 0;
   bool _requestSent = false;
   String _submittedEmail = '';
   bool _emailAlreadyInUse = false;
@@ -53,6 +58,23 @@ class _SignUpPageState extends State<SignUpPage> {
     super.dispose();
   }
 
+  void _cancelGoogleSpinner() {
+    if (_isGoogleSubmitting) {
+      _googleAttemptId++;
+      setState(() => _isGoogleSubmitting = false);
+    }
+  }
+
+  void _navigateBack() {
+    if (_isSubmitting) return;
+    _cancelGoogleSpinner();
+    if (widget.onGoToLogin != null) {
+      widget.onGoToLogin!();
+    } else {
+      Navigator.of(context).pop();
+    }
+  }
+
   int _passwordStrength(String password) {
     if (password.isEmpty) return 0;
     var score = 0;
@@ -65,12 +87,16 @@ class _SignUpPageState extends State<SignUpPage> {
 
   Future<void> _submit() async {
     if (_isSubmitting) return;
-    if (!_formKey.currentState!.validate()) return;
+    _cancelGoogleSpinner();
 
     setState(() {
-      _isSubmitting = true;
+      _autovalidateMode = AutovalidateMode.onUserInteraction;
       _emailAlreadyInUse = false;
     });
+
+    if (!_formKey.currentState!.validate()) return;
+
+    setState(() => _isSubmitting = true);
 
     final cleanEmail = _emailController.text.trim().toLowerCase();
 
@@ -118,6 +144,55 @@ class _SignUpPageState extends State<SignUpPage> {
     }
   }
 
+  Future<void> _signUpWithGoogle() async {
+    if (_isGoogleSubmitting) return;
+
+    final int attemptId = ++_googleAttemptId;
+    setState(() => _isGoogleSubmitting = true);
+
+    try {
+      final result = await _auth.signInWithGoogle().timeout(
+        const Duration(seconds: 5),
+      );
+      if (!mounted || attemptId != _googleAttemptId || result == null) return;
+
+      if (result.status == StaffAccountStatus.approved) {
+        return;
+      } else if (result.status == StaffAccountStatus.rejected) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              'Access for ${result.email} was declined. Contact your admin.',
+            ),
+          ),
+        );
+      } else {
+        setState(() {
+          _submittedEmail = result.email;
+          _requestSent = true;
+        });
+      }
+    } on TimeoutException {
+      if (!mounted || attemptId != _googleAttemptId) return;
+    } on FirebaseAuthException catch (e) {
+      if (!mounted || attemptId != _googleAttemptId) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(e.message ?? 'Google sign-up failed.')),
+      );
+    } catch (_) {
+      if (!mounted || attemptId != _googleAttemptId) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Could not sign up with Google. Try again.'),
+        ),
+      );
+    } finally {
+      if (mounted && attemptId == _googleAttemptId) {
+        setState(() => _isGoogleSubmitting = false);
+      }
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     if (_requestSent) {
@@ -145,42 +220,51 @@ class _SignUpPageState extends State<SignUpPage> {
               constraints: const BoxConstraints(maxWidth: 420),
               child: Form(
                 key: _formKey,
-                autovalidateMode: AutovalidateMode.onUserInteraction,
+                autovalidateMode: _autovalidateMode,
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
                     Row(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Container(
-                          width: 48,
-                          height: 48,
-                          decoration: BoxDecoration(
-                            color: const Color(0xFFD96B27),
-                            borderRadius: BorderRadius.circular(12),
-                          ),
-                          child: const Icon(
-                            Icons.crop_free,
-                            color: Colors.white,
-                            size: 26,
-                          ),
-                        ),
-                        const SizedBox(width: 14),
-                        const Expanded(
+                        Expanded(
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
-                              Text(
-                                'Create account',
-                                style: TextStyle(
-                                  fontSize: 24,
-                                  fontWeight: FontWeight.w700,
-                                  color: AppTheme.textColorPrimary,
-                                ),
+                              Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  IconButton(
+                                    onPressed: _isSubmitting
+                                        ? null
+                                        : _navigateBack,
+                                    padding: EdgeInsets.zero,
+                                    constraints: const BoxConstraints(),
+                                    visualDensity: VisualDensity.compact,
+                                    icon: const Icon(
+                                      Icons.arrow_back,
+                                      color: AppTheme.secondaryColor,
+                                      size: 25,
+                                    ),
+                                  ),
+                                  const SizedBox(width: 10),
+
+                                  const Flexible(
+                                    child: Text(
+                                      'Create account',
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 24,
+                                        fontWeight: FontWeight.w700,
+                                        color: AppTheme.textColorPrimary,
+                                      ),
+                                    ),
+                                  ),
+                                ],
                               ),
-                              SizedBox(height: 4),
-                              Text(
-                                'Join ARAL as a stock keeper. Your admin will approve your account.',
+                              const SizedBox(height: 4),
+                              const Text(
+                                'Join ARAL as a stock keeper and start managing the inventory.',
                                 style: TextStyle(
                                   fontSize: 13,
                                   color: AppTheme.textColorSecondary,
@@ -191,10 +275,90 @@ class _SignUpPageState extends State<SignUpPage> {
                         ),
                       ],
                     ),
-                    const SizedBox(height: 22),
+                    const SizedBox(height: 20),
+
+                    SizedBox(
+                      height: 48,
+                      child: OutlinedButton(
+                        onPressed: (_isSubmitting || _isGoogleSubmitting)
+                            ? null
+                            : _signUpWithGoogle,
+                        style: OutlinedButton.styleFrom(
+                          backgroundColor: Colors.white,
+                          foregroundColor: AppTheme.textColorPrimary,
+                          side: BorderSide(color: AppTheme.borderColor),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(10),
+                          ),
+                        ),
+                        child: _isGoogleSubmitting
+                            ? const SizedBox(
+                                width: 20,
+                                height: 20,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                  color: Color(0xFF162B49),
+                                ),
+                              )
+                            : Row(
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                children: [
+                                  Container(
+                                    width: 22,
+                                    height: 22,
+                                    alignment: Alignment.center,
+                                    decoration: BoxDecoration(
+                                      color: const Color(0xFFF8FAFC),
+                                      borderRadius: BorderRadius.circular(6),
+                                      border: Border.all(
+                                        color: const Color(0xFFE2E8F0),
+                                      ),
+                                    ),
+                                    child: const Text(
+                                      'G',
+                                      style: TextStyle(
+                                        fontSize: 14,
+                                        fontWeight: FontWeight.w800,
+                                        color: Color(0xFF4285F4),
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 10),
+                                  const Text(
+                                    'Sign up with Google',
+                                    style: TextStyle(
+                                      fontSize: 14,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                      ),
+                    ),
+                    const SizedBox(height: 18),
+
+                    Row(
+                      children: [
+                        Expanded(child: Divider(color: AppTheme.borderColor)),
+                        const Padding(
+                          padding: EdgeInsets.symmetric(horizontal: 10),
+                          child: Text(
+                            'OR WITH EMAIL',
+                            style: TextStyle(
+                              fontSize: 11,
+                              fontWeight: FontWeight.w600,
+                              letterSpacing: 0.6,
+                              color: AppTheme.textColorSecondary,
+                            ),
+                          ),
+                        ),
+                        Expanded(child: Divider(color: AppTheme.borderColor)),
+                      ],
+                    ),
+                    const SizedBox(height: 18),
 
                     const Text(
-                      'YOUR NAME',
+                      'Your Name',
                       style: TextStyle(
                         fontSize: 11,
                         fontWeight: FontWeight.w700,
@@ -207,7 +371,8 @@ class _SignUpPageState extends State<SignUpPage> {
                     _LabeledField(
                       label: 'First name',
                       controller: _firstNameController,
-                      hintText: 'Ahmad',
+                      hintText: 'Enter your first name',
+                      hintStyle: const TextStyle(color: Colors.grey),
                       prefixIcon: Icons.person_outline,
                       validator: (v) => (v == null || v.trim().isEmpty)
                           ? 'Enter your first name'
@@ -222,7 +387,8 @@ class _SignUpPageState extends State<SignUpPage> {
                           child: _LabeledField(
                             label: 'Middle name',
                             controller: _middleNameController,
-                            hintText: 'Khaled',
+                            hintText: 'Middle name',
+                            hintStyle: const TextStyle(color: Colors.grey),
                             prefixIcon: Icons.person_outline,
                             validator: (v) => (v == null || v.trim().isEmpty)
                                 ? 'Enter your middle name'
@@ -234,7 +400,8 @@ class _SignUpPageState extends State<SignUpPage> {
                           child: _LabeledField(
                             label: 'Last name',
                             controller: _lastNameController,
-                            hintText: 'Saleh',
+                            hintText: 'Last name',
+                            hintStyle: const TextStyle(color: Colors.grey),
                             prefixIcon: Icons.person_outline,
                             validator: (v) => (v == null || v.trim().isEmpty)
                                 ? 'Enter your last name'
@@ -246,10 +413,10 @@ class _SignUpPageState extends State<SignUpPage> {
                     const SizedBox(height: 20),
 
                     const Text(
-                      'YOUR ACCOUNT',
+                      'Your Account',
                       style: TextStyle(
                         fontSize: 11,
-                        fontWeight: FontWeight.w700,
+                        fontWeight: FontWeight.w800,
                         letterSpacing: 0.6,
                         color: Color(0xFFD96B27),
                       ),
@@ -259,7 +426,8 @@ class _SignUpPageState extends State<SignUpPage> {
                     _LabeledField(
                       label: 'Email',
                       controller: _emailController,
-                      hintText: 'ahmad.k@aral-inventory.com',
+                      hintText: 'Enter your email address',
+                      hintStyle: const TextStyle(color: Colors.grey),
                       prefixIcon: Icons.email_outlined,
                       keyboardType: TextInputType.emailAddress,
                       textInputAction: TextInputAction.next,
@@ -292,6 +460,7 @@ class _SignUpPageState extends State<SignUpPage> {
                       textInputAction: TextInputAction.next,
                       decoration: InputDecoration(
                         hintText: '••••••••',
+                        hintStyle: const TextStyle(color: Colors.grey),
                         prefixIcon: const Icon(Icons.lock_outline, size: 18),
                         suffixIcon: IconButton(
                           onPressed: () => setState(
@@ -353,6 +522,7 @@ class _SignUpPageState extends State<SignUpPage> {
                       label: 'Confirm password',
                       controller: _confirmPasswordController,
                       hintText: '••••••••',
+                      hintStyle: const TextStyle(color: Colors.grey),
                       prefixIcon: Icons.lock_outline,
                       obscureText: true,
                       textInputAction: TextInputAction.done,
@@ -402,15 +572,7 @@ class _SignUpPageState extends State<SignUpPage> {
                           ),
                         ),
                         GestureDetector(
-                          onTap: _isSubmitting
-                              ? null
-                              : () {
-                                  if (widget.onGoToLogin != null) {
-                                    widget.onGoToLogin!();
-                                  } else {
-                                    Navigator.of(context).pop();
-                                  }
-                                },
+                          onTap: _isSubmitting ? null : _navigateBack,
                           child: const Text(
                             'Log in',
                             style: TextStyle(
@@ -568,6 +730,7 @@ class _LabeledField extends StatelessWidget {
     required this.controller,
     required this.hintText,
     required this.prefixIcon,
+    this.hintStyle,
     this.keyboardType,
     this.obscureText = false,
     this.textInputAction,
@@ -579,6 +742,7 @@ class _LabeledField extends StatelessWidget {
   final TextEditingController controller;
   final String hintText;
   final IconData prefixIcon;
+  final TextStyle? hintStyle;
   final TextInputType? keyboardType;
   final bool obscureText;
   final TextInputAction? textInputAction;
@@ -608,6 +772,7 @@ class _LabeledField extends StatelessWidget {
           validator: validator,
           decoration: InputDecoration(
             hintText: hintText,
+            hintStyle: hintStyle,
             prefixIcon: Icon(prefixIcon, size: 18),
             border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
             errorBorder: OutlineInputBorder(
